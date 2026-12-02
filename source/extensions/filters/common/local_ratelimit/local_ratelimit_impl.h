@@ -34,6 +34,10 @@ public:
                     TimeSource& time_source, bool shadow_mode);
   // add a new user configured descriptor to the set.
   RateLimitTokenBucketSharedPtr addOrGetDescriptor(const RateLimit::Descriptor& request_descriptor);
+  // Read-only lookup for PEEK mode: returns the existing bucket on hit, or an immutable untouched
+  // bucket template on miss without mutating the cache or LRU order.
+  RateLimitTokenBucketSharedPtr
+  findBucketForPeek(const RateLimit::Descriptor& request_descriptor) const;
 
 private:
   using LruList = std::list<RateLimit::Descriptor>;
@@ -49,6 +53,7 @@ private:
   uint32_t lru_size_;
   TimeSource& time_source_;
   const bool shadow_mode_{false};
+  const RateLimitTokenBucketSharedPtr untouched_bucket_;
 };
 
 using DynamicDescriptorSharedPtr = std::shared_ptr<DynamicDescriptor>;
@@ -60,10 +65,12 @@ public:
                      DynamicDescriptorSharedPtr dynamic_descriptor);
   // pass request_descriptors to the dynamic descriptor set to get the token bucket.
   RateLimitTokenBucketSharedPtr getBucket(const RateLimit::Descriptor&);
+  // Read-only lookup for PEEK mode without mutating dynamic descriptor caches.
+  RateLimitTokenBucketSharedPtr findBucketForPeek(const RateLimit::Descriptor&) const;
 
 private:
   bool matchDescriptorEntries(const std::vector<RateLimit::DescriptorEntry>& request_entries,
-                              const std::vector<RateLimit::DescriptorEntry>& user_entries);
+                              const std::vector<RateLimit::DescriptorEntry>& user_entries) const;
   RateLimit::LocalDescriptor::Map<DynamicDescriptorSharedPtr> config_descriptors_;
 };
 
@@ -115,6 +122,10 @@ public:
   // below zero by at most max_tokens. Later requests wait until the refill repays the debt.
   // Returns false only when the bucket is already at the debt cap.
   bool consume(double factor = 1.0, uint64_t tokens = 1, bool overdraft = false);
+  // Checks whether `to_consume` tokens can be consumed from a single remaining-token snapshot
+  // without mutating the bucket, and optionally populates `status` from that same snapshot.
+  bool peek(double factor = 1.0, uint64_t to_consume = 1, bool is_refund = false,
+            RateLimit::DescriptorStatus* status = nullptr) const;
   // Refill tokens back to the bucket, capped at max_tokens.
   void refill(uint64_t tokens);
   double fillRate() const { return token_bucket_.fillRate(); }
@@ -132,7 +143,10 @@ public:
   }
 
 private:
+  double requiredThreshold(double factor, uint64_t to_consume) const;
+
   AtomicTokenBucketImpl token_bucket_;
+  const uint64_t tokens_per_fill_;
   const std::chrono::milliseconds fill_interval_;
   const bool shadow_mode_{false};
   const bool preserve_one_request_;
@@ -154,12 +168,20 @@ public:
   LocalRateLimiter::Result
   requestAllowed(absl::Span<const RateLimit::Descriptor> request_descriptors) override;
 
+  // Evaluates all `request_descriptors` against matched descriptor buckets without consuming,
+  // refilling, or mutating wildcard descriptor caches. Ignores the default token bucket, and
+  // optionally populates per-descriptor statuses parallel to `request_descriptors`.
+  LocalRateLimiter::Result
+  peekDescriptors(absl::Span<const RateLimit::Descriptor> request_descriptors,
+                  std::vector<RateLimit::DescriptorStatus>* statuses = nullptr) const;
+
   // Account for completed descriptor usage without enforcement. Usage beyond the remaining budget
   // overdraws the bucket. The default bucket is consumed only on the request path.
   void consumeDescriptors(absl::Span<const RateLimit::Descriptor> request_descriptors);
 
 private:
   RateLimitTokenBucketSharedPtr getBucket(const RateLimit::Descriptor& descriptor);
+  RateLimitTokenBucketSharedPtr findBucketForPeek(const RateLimit::Descriptor& descriptor) const;
   RateLimitTokenBucketSharedPtr default_token_bucket_;
 
   TimeSource& time_source_;
